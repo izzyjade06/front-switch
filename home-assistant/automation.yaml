@@ -1,0 +1,19 @@
+# Example Home Assistant automation for front-switch's "Announce switches through Home Assistant" setting.
+# Add it under automation: in configuration.yaml (or paste it into a new automation in YAML mode), change the
+# speaker, and give front-switch this address in its Settings:
+#   http://<your Home Assistant>:8123/api/webhook/front-switch
+- id: front_switch_announce
+  alias: Announce front switches
+  mode: queued
+  triggers:
+    - trigger: webhook
+      webhook_id: front-switch
+      allowed_methods: [POST]
+      local_only: true
+  actions:
+    - action: tts.speak
+      target:
+        entity_id: tts.home_assistant_cloud   # your text-to-speech engine
+      data:
+        media_player_entity_id: media_player.living_room   # your speaker
+        message: "{{ trigger.json.message }}"

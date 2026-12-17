@@ -1,0 +1,104 @@
+#!/usr/bin/bash
+# front-switch: https://github.com/izzyjade06/front-switch (MIT licence).
+# Log who is fronting in PluralKit. A list of the system's members opens with whoever is
+# fronting now already ticked; tick everyone who's in front (more than one is a co-front) and press OK. PluralKit
+# records the switch, so Discord autoproxy (front mode) and anything else that asks PluralKit follow it.
+# The first time, it asks for the PluralKit token (DM PluralKit "pk;token" to get it) and keeps it in the desktop's
+# password store (oo7), never in a file. The Settings button has "Announce switches through Home Assistant", off by
+# default: when ticked it asks for a Home Assistant webhook address (kept in ~/.config/front-switch/settings) and
+# sends {"message": "Now fronting: ..."} there, for an automation to read out on a speaker.
+set -uo pipefail
+
+API=https://api.pluralkit.me/v2
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/front-switch/settings"
+TITLE="Who's fronting"
+
+say() { notify-send -a "$TITLE" "$TITLE" "$1" 2>/dev/null || true; }
+fail() { zenity --error --title="$TITLE" --text="$1" 2>/dev/null; exit 1; }
+
+token() { secret-tool lookup service pluralkit kind token 2>/dev/null; }
+ask_token() {
+  local t
+  t=$(zenity --password --title="PluralKit token (DM PluralKit pk;token to get it)") || exit 0
+  [[ -n $t ]] || exit 0
+  printf '%s' "$t" | secret-tool store --label="PluralKit token" service pluralkit kind token \
+    || fail "Couldn't save the token in the password store."
+}
+pk() { # pk METHOD PATH [JSON]
+  local tok data=(); tok=$(token)
+  [[ $# -ge 3 ]] && data=(--data "$3")
+  curl -fsS --max-time 15 -X "$1" -H "Authorization: $tok" -H "Content-Type: application/json" \
+    -H "User-Agent: front-switch (https://github.com/izzyjade06/front-switch)" "${data[@]}" "$API$2"
+}
+
+setting() { [[ -f $CONF ]] && sed -n "s/^$1=//p" "$CONF" | tail -n1; }
+announce_on() { [[ $(setting announce) == 1 && -n $(setting webhook) ]]; }
+settings() {
+  local on=FALSE picked hook
+  announce_on && on=TRUE
+  picked=$(zenity --list --checklist --title="$TITLE: settings" --text="Tick to turn on." \
+    --column="On" --column="Setting" "$on" "Announce switches through Home Assistant" --width=460 --height=220) || return
+  hook=$(setting webhook)
+  if [[ $picked == *Announce* ]]; then
+    hook=$(zenity --entry --title="$TITLE: settings" --entry-text="$hook" \
+      --text="Home Assistant webhook address, like http://homeassistant.local:8123/api/webhook/front-switch") || return
+    [[ -n $hook ]] || { say "No address given, so announcements stay off."; picked=""; }
+  fi
+  mkdir -p "$(dirname "$CONF")"
+  if [[ $picked == *Announce* ]]; then printf 'announce=1\nwebhook=%s\n' "$hook" > "$CONF"; say "Switches will be announced."
+  else printf 'announce=0\nwebhook=%s\n' "$hook" > "$CONF"; say "Switches won't be announced."; fi
+}
+
+[[ -n $(token) ]] || ask_token
+
+while true; do
+  members=$(pk GET /systems/@me/members) || {
+    zenity --question --title="$TITLE" --text="PluralKit didn't answer, or the token was refused. Enter the token again?" \
+      && { ask_token; continue; }
+    exit 1; }
+  fronters=$(pk GET /systems/@me/fronters | jq -r '[.members[]?.id] | join(" ")' 2>/dev/null || true)
+
+  rows=()
+  while IFS=$'\t' read -r id name; do
+    if [[ " $fronters " == *" $id "* ]]; then rows+=(TRUE); else rows+=(FALSE); fi
+    rows+=("$id" "$name")
+  done < <(jq -r 'sort_by((.display_name // .name) | ascii_downcase)[] | [.id, (.display_name // .name)] | @tsv' <<<"$members")
+
+  picked=$(zenity --list --checklist --title="$TITLE" --text="Tick everyone who's in front now, then OK." \
+    --column="Front" --column="id" --column="Member" --hide-column=2 --print-column=2 --separator=$'\n' \
+    --extra-button="Settings" --width=420 --height=600 "${rows[@]}")
+  rc=$?
+  if [[ $picked == Settings ]]; then settings; continue; fi
+  [[ $rc -eq 0 ]] || exit 0
+  break
+done
+
+ids=$(grep -v '^$' <<<"$picked" | jq -R . | jq -sc .)
+# PluralKit's order matters: the first member of a switch is the main fronter, the one autoproxy (front mode) posts
+# as. With more than one ticked, ask who that is (the current main fronter is pre-selected) and put them first.
+if [[ $(jq length <<<"$ids") -gt 1 ]]; then
+  first_now=${fronters%% *}
+  rows=()
+  while IFS=$'\t' read -r id name; do
+    if [[ $id == "$first_now" ]]; then rows+=(TRUE); else rows+=(FALSE); fi
+    rows+=("$id" "$name")
+  done < <(jq -r --argjson ids "$ids" '.[] | select(.id as $i | $ids | index($i)) | [.id, (.display_name // .name)] | @tsv' <<<"$members")
+  [[ " ${rows[*]} " == *" TRUE "* ]] || rows[0]=TRUE
+  top=$(zenity --list --radiolist --title="$TITLE" --text="Who's at the front? Discord posts as them." \
+    --column="Main" --column="id" --column="Member" --hide-column=2 --print-column=2 \
+    --width=420 --height=400 "${rows[@]}") || exit 0
+  [[ -n $top ]] && ids=$(jq -c --arg t "$top" '[$t] + map(select(. != $t))' <<<"$ids")
+fi
+if [[ $ids == '[]' ]]; then
+  zenity --question --title="$TITLE" --text="Nobody is ticked. Log that nobody is fronting?" || exit 0
+fi
+pk POST /systems/@me/switches "{\"members\":$ids}" >/dev/null || fail "PluralKit didn't take the switch. Nothing changed."
+
+names=$(jq -r --argjson ids "$ids" '[$ids[] as $i | .[] | select(.id == $i) | (.display_name // .name)]
+  | if length == 0 then "nobody" elif length == 1 then .[0] else (.[:-1] | join(", ")) + " and " + .[-1] end' <<<"$members")
+say "Now fronting: $names."
+if announce_on; then
+  curl -fsS --max-time 10 -X POST -H "Content-Type: application/json" \
+    --data "$(jq -nc --arg m "Now fronting: $names." '{message: $m}')" "$(setting webhook)" >/dev/null 2>&1 \
+    || say "Home Assistant couldn't be reached; PluralKit has the switch."
+fi
